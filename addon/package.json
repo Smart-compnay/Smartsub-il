@@ -1,0 +1,6 @@
+{
+"name": "smartsubs-il",
+"version": "1.0.0",
+"main": "addon.js",
+"scripts": { "start": "node addon.js" }
+}
