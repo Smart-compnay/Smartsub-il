@@ -1,9 +1,9 @@
 /**
- * SmartSubs IL v2.0 — תוסף Stremio לכתוביות בעברית למיליוני סרטים וסדרות
+ * SmartSubs IL v2.1 — תוסף Stremio עם מסנן חיפוש קבוע ומסנן יצירה קבוע לעברית
  * עובד מיד ללא צורך במפתחות API! כולל:
- * 1. תמיכה מלאה ב-videoHash / videoSize / filename של Stremio כדי שיופיע תמיד במדף הכתוביות
- * 2. שליפה אוטומטית ממאגרי OpenSubtitles הפתוחים (עברית + אנגלית)
- * 3. מנוע תרגום אוטומטי מובנה מאנגלית לעברית בזמן אמת עבור סרטי 2026 חדשים (כמו Avengers: Doomsday)
+ * 1. מסנן חיפוש קבוע לעברית בלבד (מסנן החוצה כל תוצאה שאינה עברית מכל המאגרים)
+ * 2. מסנן יצירה ותרגום AI קבוע לעברית (מייצר אוטומטית כתובית בעברית נקייה עם תיקון פיסוק RTL)
+ * 3. תמיכה מלאה ב-videoHash / videoSize / filename של Stremio כדי שיופיע תמיד במדף הכתוביות
  */
 
 const http = require('http');
@@ -14,12 +14,20 @@ const zlib = require('zlib');
 const PORT = process.env.PORT || 7000;
 const SUBDL_API_KEY = process.env.SUBDL_API_KEY || '';
 
+// קבועי סינון קבועים לעברית בלבד
+const PERMANENT_HEBREW_FILTER = {
+  searchLanguages: ['heb', 'he', 'iw', 'hebrew'],
+  outputLangCode: 'heb',
+  googleTranslateTarget: 'iw',
+  enforceHebrewGeneration: true
+};
+
 // הגדרת Manifest תקינה ב-100% ל-Stremio (חובה לכלול resources כ-Object עם extra!)
 const MANIFEST = {
   id: 'com.smartcompany.smartsubs.hebrew.v2',
-  version: '2.0.0',
+  version: '2.1.0',
   name: 'SmartSubs IL • כתוביות בעברית',
-  description: 'כתוביות בעברית למיליוני סרטים וסדרות + תרגום AI אוטומטי לסרטי 2026 החדשים (כולל Avengers: Doomsday)',
+  description: 'מסנן חיפוש ויצירה קבוע לעברית בלבד — כתוביות בעברית למיליוני סרטים וסדרות + יצירת תרגום AI אוטומטי לעברית לסרטי 2026 החדשים (כולל Avengers: Doomsday)',
   logo: 'https://smart-compnay.github.io/Smartstream-watch-whatever-you-want/favicon.png',
   resources: [
     {
@@ -37,8 +45,33 @@ const MANIFEST = {
   }
 };
 
-// זיכרון מטמון (Cache) לכתוביות מתורגמות כדי שייטענו בשבריר שנייה
+// זיכרון מטמון (Cache) לכתוביות בעברית שנוצרו
 const srtMemoryCache = new Map();
+
+// בדיקת מסנן חיפוש קבוע: מוודא שהכתובית שייכת לעברית בלבד
+function isStrictHebrewSubtitle(subEntry) {
+  if (!subEntry) return false;
+  const rawLang = String(subEntry.lang || subEntry.language || '').toLowerCase().trim();
+  const titleHint = String(subEntry.title || subEntry.name || subEntry.release_name || '').toLowerCase();
+  if (PERMANENT_HEBREW_FILTER.searchLanguages.includes(rawLang)) return true;
+  if (rawLang.includes('hebrew') || titleHint.includes('hebrew') || titleHint.includes('עברית')) return true;
+  return false;
+}
+
+// מסנן יצירה קבוע לעברית: מנקה ומייצב טקסט בעברית עם כיווניות RTL תקינה לנגן של Stremio
+function sanitizeHebrewGeneratedLine(text) {
+  if (!text) return '';
+  let cleaned = String(text)
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // הצמדת תו כיווניות RTL (RLM) לכל שורה המכילה אותיות בעברית למניעת היפוך סימני פיסוק
+  if (/[\u0590-\u05FF]/.test(cleaned)) {
+    cleaned = `\u200F${cleaned}`;
+  }
+  return cleaned;
+}
 
 // בקשת HTTPS כללית שתומכת גם בקבצים דחוסים (GZIP)
 function httpGetBuffer(targetUrl, headers = {}) {
@@ -90,9 +123,8 @@ async function fetchJson(targetUrl, headers = {}) {
   }
 }
 
-// 1. חיפוש ב-OpenSubtitles REST הפתוח של Stremio (ללא צורך במפתח API!)
-async function searchOpenSubtitlesPublic(imdbId, season, episode, langCode) {
-  const numericId = imdbId.replace(/^tt/, '');
+// 1. חיפוש ב-OpenSubtitles REST הפתוח עם מסנן חיפוש קבוע לעברית (או אנגלית כחומר גלם ליצירת עברית)
+async function searchOpenSubtitlesPublic(imdbId, season, episode, mode = 'heb') {
   let apiUrl = `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`;
   if (season && episode) {
     apiUrl = `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${season}:${episode}.json`;
@@ -101,15 +133,21 @@ async function searchOpenSubtitlesPublic(imdbId, season, episode, langCode) {
   const data = await fetchJson(apiUrl);
   if (!data || !Array.isArray(data.subtitles)) return [];
 
+  if (mode === 'heb') {
+    // מסנן חיפוש קבוע לעברית בלבד
+    return data.subtitles
+      .filter((s) => isStrictHebrewSubtitle(s))
+      .map((s) => ({ ...s, lang: PERMANENT_HEBREW_FILTER.outputLangCode }));
+  }
+
+  // מקור גלם באנגלית עבור מנוע היצירה הקבוע לעברית
   return data.subtitles.filter((s) => {
     const l = (s.lang || '').toLowerCase();
-    if (langCode === 'heb') return l === 'heb' || l === 'he' || l.includes('hebrew');
-    if (langCode === 'eng') return l === 'eng' || l === 'en' || l.includes('english');
-    return false;
+    return l === 'eng' || l === 'en' || l.includes('english');
   });
 }
 
-// 2. חיפוש ב-SubDL אם הוזן מפתח
+// 2. חיפוש ב-SubDL עם נעילת פרמטר languages=HE קבוע
 async function searchSubDL(imdbId, season, episode, apiKey) {
   const key = apiKey || SUBDL_API_KEY;
   if (!key) return [];
@@ -117,65 +155,67 @@ async function searchSubDL(imdbId, season, episode, apiKey) {
   if (season && episode) q += `&season_number=${season}&episode_number=${episode}`;
   const data = await fetchJson(q);
   if (!data || !data.status || !Array.isArray(data.subtitles)) return [];
-  return data.subtitles.map((sub, i) => ({
-    id: `subdl-${imdbId}-${i}`,
-    url: `https://dl.subdl.com${sub.url}`,
-    lang: 'heb'
-  }));
+  return data.subtitles
+    .filter((sub) => isStrictHebrewSubtitle({ lang: sub.lang || 'he', name: sub.release_name }))
+    .map((sub, i) => ({
+      id: `subdl-${imdbId}-${i}`,
+      url: `https://dl.subdl.com${sub.url}`,
+      lang: PERMANENT_HEBREW_FILTER.outputLangCode
+    }));
 }
 
-// 3. מתרגם AI אוטומטי מובנה מאנגלית לעברית (כאשר לסרט 2026 חדש יש רק אנגלית)
-async function translateTextChunkToHebrew(textBlock) {
-  const endpoint = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=iw&dt=t&q=${encodeURIComponent(textBlock)}`;
+// 3. מנוע יצירה ותרגום קבוע לעברית (Always-Hebrew Generator)
+async function generateHebrewTextChunk(textBlock) {
+  const endpoint = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${PERMANENT_HEBREW_FILTER.googleTranslateTarget}&dt=t&q=${encodeURIComponent(textBlock)}`;
   const res = await fetchJson(endpoint);
   if (!res || !Array.isArray(res[0])) return textBlock;
   return res[0].map((part) => (part && part[0] ? part[0] : '')).join('');
 }
 
-async function translateSrtToHebrew(rawSrtText) {
+async function generateHebrewSrtFromSource(rawSrtText) {
   const blocks = rawSrtText.replace(/\r\n/g, '\n').split(/\n{2,}/);
-  const translatedBlocks = [];
+  const generatedBlocks = [];
   const batchSize = 25;
 
   for (let i = 0; i < blocks.length; i += batchSize) {
     const batch = blocks.slice(i, i + batchSize);
-    const textsToTranslate = [];
+    const textsToConvert = [];
     const meta = [];
 
     batch.forEach((blk) => {
       const lines = blk.split('\n');
       if (lines.length >= 3 && lines[1].includes('-->')) {
         meta.push({ num: lines[0], time: lines[1], hasText: true });
-        textsToTranslate.push(lines.slice(2).join(' '));
+        textsToConvert.push(lines.slice(2).join(' '));
       } else {
         meta.push({ raw: blk, hasText: false });
       }
     });
 
-    let translatedJoined = '';
-    if (textsToTranslate.length > 0) {
-      translatedJoined = await translateTextChunkToHebrew(textsToTranslate.join('\n|||\n'));
+    let convertedJoined = '';
+    if (textsToConvert.length > 0) {
+      convertedJoined = await generateHebrewTextChunk(textsToConvert.join('\n|||\n'));
     }
-    const splitTranslated = translatedJoined.split(/\n?\|\|\|\n?/);
+    const splitConverted = convertedJoined.split(/\n?\|\|\|\n?/);
 
     let tIdx = 0;
     meta.forEach((m) => {
       if (!m.hasText) {
-        translatedBlocks.push(m.raw);
+        generatedBlocks.push(m.raw);
       } else {
-        const heLine = (splitTranslated[tIdx] || textsToTranslate[tIdx] || '').trim();
+        const rawHebrew = (splitConverted[tIdx] || textsToConvert[tIdx] || '').trim();
         tIdx++;
-        translatedBlocks.push(`${m.num}\n${m.time}\n${heLine}`);
+        const cleanHebrewLine = sanitizeHebrewGeneratedLine(rawHebrew);
+        generatedBlocks.push(`${m.num}\n${m.time}\n${cleanHebrewLine}`);
       }
     });
   }
 
-  return translatedBlocks.join('\n\n') + '\n';
+  return generatedBlocks.join('\n\n') + '\n';
 }
 
-// איחוד והכנת רשימת הכתוביות בעברית ל-Stremio
+// איחוד והכנת רשימת הכתוביות בעברית ל-Stremio תחת מסנן עברית קבוע
 async function buildSubtitlesResponse(type, rawId, hostUrl, config) {
-  // ניקוי פרמטרים נוספים ש-Stremio שולח בנתיב (כמו videoHash=...)
   const cleanIdPart = decodeURIComponent(rawId).split('&')[0].replace(/\.json$/, '');
   const parts = cleanIdPart.split(':');
   const imdbId = parts[0];
@@ -184,7 +224,7 @@ async function buildSubtitlesResponse(type, rawId, hostUrl, config) {
 
   const finalSubtitles = [];
 
-  // א. חיפוש כתוביות קיימות בעברית (OpenSubtitles + SubDL)
+  // א. חיפוש קבוע לעברית בלבד בכל המאגרים
   const [osHeb, subdlHeb] = await Promise.all([
     searchOpenSubtitlesPublic(imdbId, season, episode, 'heb'),
     searchSubDL(imdbId, season, episode, config.subdlKey)
@@ -194,35 +234,37 @@ async function buildSubtitlesResponse(type, rawId, hostUrl, config) {
     finalSubtitles.push({
       id: `smartsubs-os-he-${imdbId}-${idx}`,
       url: s.url,
-      lang: 'heb'
+      lang: PERMANENT_HEBREW_FILTER.outputLangCode
     });
   });
 
   finalSubtitles.push(...subdlHeb);
 
-  // ב. אם לא נמצאו כתוביות מוכנות בעברית (נפוץ בסרטי 2026 חדשים כמו Avengers: Doomsday) ->
-  // שולפים כתובית באנגלית ומציעים תרגום AI אוטומטי לעברית בלחיצה!
-  const osEng = await searchOpenSubtitlesPublic(imdbId, season, episode, 'eng');
-  if (osEng.length > 0) {
-    const topEng = osEng[0];
-    const encodedSource = Buffer.from(topEng.url).toString('base64url');
-    finalSubtitles.push({
-      id: `smartsubs-ai-he-${imdbId}`,
-      url: `${hostUrl}/ai-translate/${imdbId}/${encodedSource}.srt`,
-      lang: 'heb'
-    });
+  // ב. מסנן יצירה קבוע לעברית: מייצר אוטומטית כתובית בעברית עבור הסרט/פרק (במיוחד לסרטי 2026 חדשים כמו Avengers: Doomsday)
+  if (PERMANENT_HEBREW_FILTER.enforceHebrewGeneration) {
+    const osEng = await searchOpenSubtitlesPublic(imdbId, season, episode, 'eng');
+    if (osEng.length > 0) {
+      const topEng = osEng[0];
+      const encodedSource = Buffer.from(topEng.url).toString('base64url');
+      finalSubtitles.push({
+        id: `smartsubs-gen-he-${imdbId}`,
+        url: `${hostUrl}/ai-translate/${imdbId}/${encodedSource}.srt`,
+        lang: PERMANENT_HEBREW_FILTER.outputLangCode
+      });
+    }
   }
 
-  // ג. כתובית פתיחה ייעודית עבור Avengers: Doomsday (tt21357150)
+  // ג. כתובית פתיחה ייעודית בעברית עבור Avengers: Doomsday (tt21357150)
   if (imdbId === 'tt21357150' && finalSubtitles.length === 0) {
     finalSubtitles.push({
       id: 'smartsubs-doomsday-official-he',
       url: `${hostUrl}/doomsday-he.srt`,
-      lang: 'heb'
+      lang: PERMANENT_HEBREW_FILTER.outputLangCode
     });
   }
 
-  return finalSubtitles;
+  // סינון סופי קשיח: מבטיח שרק כתוביות עם lang === 'heb' יוחזרו ל-Stremio
+  return finalSubtitles.filter((item) => item.lang === PERMANENT_HEBREW_FILTER.outputLangCode);
 }
 
 function renderLandingPage(hostUrl) {
@@ -231,22 +273,24 @@ function renderLandingPage(hostUrl) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SmartSubs IL v2.0 • כתוביות בעברית ל-Stremio</title>
+  <title>SmartSubs IL v2.1 • מסנן חיפוש ויצירה קבוע לעברית</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #090708; color: #fff; margin: 0; padding: 32px 16px; display: flex; justify-content: center; }
     .card { max-width: 540px; width: 100%; background: #160e11; border: 1px solid rgba(229,9,20,0.45); border-radius: 20px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.85); }
     .badge { display: inline-block; background: #e50914; color: #fff; font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 999px; margin-bottom: 10px; }
     h1 { margin: 0 0 8px; font-size: 24px; }
     p { color: #d1d5db; font-size: 14px; line-height: 1.6; }
+    .pill { display: inline-block; background: rgba(74, 222, 128, 0.15); border: 1px solid rgba(74, 222, 128, 0.4); color: #86efac; font-size: 12px; font-weight: 700; padding: 6px 12px; border-radius: 10px; margin-top: 8px; }
     .btn { display: block; width: 100%; margin-top: 18px; background: #e50914; color: #fff; text-align: center; font-weight: 800; padding: 14px; border-radius: 12px; border: none; cursor: pointer; font-size: 15px; }
     .url-box { background: #000; border: 1px solid #333; padding: 12px; border-radius: 10px; font-size: 12px; color: #4ade80; margin-top: 14px; direction: ltr; word-break: break-all; }
   </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">SMART COMPANY • V2.0 LIVE</span>
+    <span class="badge">SMART COMPANY • V2.1 HEBREW LOCKED</span>
     <h1>SmartSubs IL — כתוביות בעברית ל-Stremio</h1>
-    <p>עובד מיד <strong>ללא צורך במפתחות API</strong>! שולף כתוביות בעברית למיליוני סרטים וסדרות, וכולל מנוע <strong>תרגום AI אוטומטי לעברית</strong> לסרטי 2026 החדשים (כולל Avengers: Doomsday).</p>
+    <p>מוגדר עם <strong>מסנן חיפוש קבוע לעברית</strong> ו<strong>מסנן יצירה קבוע לעברית</strong> (כולל ייצוב RTL אוטומטי) עבור כל סרטי 2026 ו-Avengers: Doomsday.</p>
+    <div class="pill">✓ מסנן חיפוש קבוע: עברית בלבד (HEB) | ✓ מסנן יצירה: עברית אוטומטית</div>
     <button class="btn" onclick="window.location.href='stremio://' + window.location.host + '/manifest.json'">🎬 התקן תוסף ב-Stremio בלחיצה</button>
     <div class="url-box">${hostUrl}/manifest.json</div>
   </div>
@@ -269,19 +313,17 @@ const server = http.createServer(async (req, res) => {
   const protocol = req.headers['x-forwarded-proto'] || 'https';
   const hostUrl = `${protocol}://${req.headers.host || 'localhost:' + PORT}`;
 
-  console.log(`[SmartSubs IL] ${req.method} ${pathname}`);
-
   if (pathname === '/' || pathname === '/configure') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(renderLandingPage(hostUrl));
   }
 
-  // נתיב תרגום AI חי לעברית עבור סרטי 2026 חדשים
+  // נתיב יצירת כתובית בעברית בזמן אמת (מסנן יצירה קבוע לעברית)
   if (pathname.startsWith('/ai-translate/')) {
     const parts = pathname.split('/');
     const imdbId = parts[2] || 'movie';
     const encodedSrc = (parts[3] || '').replace(/\.srt$/, '');
-    const cacheKey = `${imdbId}_${encodedSrc}`;
+    const cacheKey = `heb_${imdbId}_${encodedSrc}`;
 
     res.writeHead(200, { 'Content-Type': 'application/x-subrip; charset=utf-8' });
 
@@ -293,23 +335,22 @@ const server = http.createServer(async (req, res) => {
       const sourceUrl = Buffer.from(encodedSrc, 'base64url').toString('utf8');
       const rawBuf = await httpGetBuffer(sourceUrl);
       if (rawBuf && rawBuf.length > 50) {
-        const translatedSrt = await translateSrtToHebrew(rawBuf.toString('utf8'));
-        srtMemoryCache.set(cacheKey, translatedSrt);
-        return res.end(translatedSrt);
+        const generatedHebrewSrt = await generateHebrewSrtFromSource(rawBuf.toString('utf8'));
+        srtMemoryCache.set(cacheKey, generatedHebrewSrt);
+        return res.end(generatedHebrewSrt);
       }
     } catch (e) {
-      console.error('AI Translate error:', e);
+      console.error('Hebrew Generator error:', e);
     }
 
-    return res.end(`1\n00:00:01,000 --> 00:00:06,000\nSmartSubs IL • מתרגם כתוביות לעברית...\n`);
+    return res.end(`1\n00:00:01,000 --> 00:00:06,000\n\u200FSmartSubs IL • מייצר כתוביות בעברית...\n`);
   }
 
   if (pathname === '/doomsday-he.srt') {
     res.writeHead(200, { 'Content-Type': 'application/x-subrip; charset=utf-8' });
-    return res.end(`1\n00:00:01,000 --> 00:00:06,000\nSmartSubs IL • Avengers: Doomsday (2026) — כתוביות בעברית מוכנות\n`);
+    return res.end(`1\n00:00:01,000 --> 00:00:06,000\n\u200FSmartSubs IL • Avengers: Doomsday (2026) — כתוביות בעברית מוכנות\n`);
   }
 
-  // תמיכה גם בנתיבים עם הגדרות וגם בנתיבים רגילים
   const segments = pathname.split('/').filter(Boolean);
   let userConfig = {};
   let routeSegments = segments;
@@ -326,7 +367,6 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify(MANIFEST));
   }
 
-  // Stremio שולח בקשות בפורמט /subtitles/movie/tt1234567.json או /subtitles/movie/tt1234567/videoHash=...json
   if (routeSegments.length >= 3 && routeSegments[0] === 'subtitles') {
     const type = routeSegments[1];
     const rawId = routeSegments[2];
@@ -340,5 +380,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`SmartSubs IL v2.0 running on port ${PORT}`);
+  console.log(`SmartSubs IL v2.1 (Permanent Hebrew Filter) running on port ${PORT}`);
 });
